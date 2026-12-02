@@ -208,7 +208,7 @@ Begin
         For Update Skip Locked Limit 100
     )
     Update public.raw_api_data As item
-    Set status = 'pending', claim_expires_at = Null,
+    Set status = 'pending', claim_token = Null, claim_expires_at = Null,
         last_error = 'recovered expired processing claim'
     From abandoned Where item.id = abandoned.id;
 
@@ -307,13 +307,55 @@ End;
 $$;
 
 
+-- Fence publication in the database, including the gap after a worker's renewal.
+-- Lock first and check the lease after any lock wait. Recovery cannot reclaim the
+-- raw item between this ownership check and the post insert in this transaction.
+Create Or Replace Function public.insert_claimed_post(
+    p_raw_id uuid, p_claim_token uuid, p_post jsonb
+)
+Returns uuid
+Language plpgsql
+Security Definer
+Set search_path = public
+As $$
+Declare
+    item public.raw_api_data%rowtype;
+    post public.posts%rowtype;
+Begin
+    Select * Into item From public.raw_api_data
+    Where id = p_raw_id For Update;
+
+    If Not Found Or p_claim_token Is Null
+      Or item.status Is Distinct From 'processing'
+      Or item.claim_token Is Distinct From p_claim_token
+      Or item.claim_expires_at Is Null
+      Or item.claim_expires_at <= clock_timestamp() Then
+        Raise Exception 'raw item claim is no longer owned' Using errcode = '55000';
+    End If;
+
+    Select * Into post From jsonb_populate_record(Null::public.posts, p_post);
+    Insert Into public.posts (
+        id, slug, title, summary, description, source_url, source_name,
+        image_url, tags, difficulty, read_time, embedding, raw_item_id, likes_count
+    ) Values (
+        post.id, post.slug, post.title, post.summary, post.description,
+        post.source_url, post.source_name, post.image_url, post.tags,
+        post.difficulty, post.read_time, post.embedding, p_raw_id, 0
+    );
+    Return post.id;
+End;
+$$;
+
+
 Revoke All On Function public.claim_pending_raw_items(integer, uuid, integer) From Public, anon, authenticated;
 Revoke All On Function public.renew_raw_item_claim(uuid, uuid) From Public, anon, authenticated;
 Revoke All On Function public.transition_raw_item_status(uuid, text, text, text, uuid, boolean) From Public, anon, authenticated;
+Revoke All On Function public.insert_claimed_post(uuid, uuid, jsonb) From Public, anon, authenticated;
 
 Grant Execute On Function public.claim_pending_raw_items(integer, uuid, integer) To service_role;
 Grant Execute On Function public.renew_raw_item_claim(uuid, uuid) To service_role;
 Grant Execute On Function public.transition_raw_item_status(uuid, text, text, text, uuid, boolean) To service_role;
+Grant Execute On Function public.insert_claimed_post(uuid, uuid, jsonb) To service_role;
 
 
 -- Aggregate-only pipeline figures for the public landing page.

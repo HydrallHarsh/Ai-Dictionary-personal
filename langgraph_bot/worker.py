@@ -112,7 +112,8 @@ def drain_queue(
                 settled.add(raw_id)
                 counts["skipped"] += 1
                 continue
-            publish(result)
+            # Ownership comes from this claim, independent of graph output.
+            publish({**result, "raw_id": raw_id, "claim_token": token})
             transition(raw_id, "succeeded", expected_status="processing", claim_token=token)
             settled.add(raw_id)
             counts["succeeded"] += 1

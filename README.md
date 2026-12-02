@@ -182,13 +182,10 @@ Frontend linting uses Biome only. Backend Python projects use `uv`; Ruff is conf
 cd frontend
 pnpm lint
 pnpm typecheck
-pnpm test
 pnpm build
 ```
 
 See [CHANGELOG.md](CHANGELOG.md) for project history.
-
-For a build check without a real Supabase database, use `pnpm build:offline`. It replaces the Supabase endpoint and key only in the child build process with a local HTTP fixture, and writes test artifacts to `.next-offline`. These artifacts are for validation only. Normal production builds still use your configured project. Run Python unit tests from the root with `uv run --project backend python -m pytest`; the test fixtures use fake credentials and block external network connections. Pull requests run these checks automatically.
 
 ## Contributing
 
