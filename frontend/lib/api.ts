@@ -1,4 +1,14 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+export class ApiRequestError extends Error {
+	constructor(
+		message: string,
+		readonly status: number,
+	) {
+		super(message);
+		this.name = "ApiRequestError";
+	}
+}
 
 // No Login Response Interface because response returns No Content (204) on successful login
 export interface LoginPayload {
@@ -8,14 +18,28 @@ export interface LoginPayload {
 export interface RegisterPayload {
 	email: string;
 	password: string;
+	username: string;
 }
 
-export interface RegisterResponse {
+export interface Account {
 	id: string;
 	email: string;
+	username: string | null;
 	is_active: boolean;
 	is_verified: boolean;
 	is_superuser: boolean;
+}
+
+async function responseError(response: Response, fallback: string) {
+	const { detail } = await response.json().catch(() => ({}));
+	const validationMessage = Array.isArray(detail) ? detail[0]?.msg : undefined;
+	const message =
+		typeof detail === "string"
+			? detail
+			: typeof validationMessage === "string"
+				? validationMessage
+				: fallback;
+	return new ApiRequestError(message, response.status);
 }
 
 /**
@@ -42,7 +66,11 @@ export async function loginUser(payload: LoginPayload): Promise<boolean> {
 		});
 		if (!response.ok) {
 			const data = await response.json().catch(() => {});
-			throw new Error(data?.detail || "Login failed");
+			throw new Error(
+				data?.detail === "LOGIN_BAD_CREDENTIALS"
+					? "Incorrect username, email, or password."
+					: "Could not sign in. Please try again.",
+			);
 		}
 		return true;
 	} catch (error) {
@@ -54,14 +82,12 @@ export async function loginUser(payload: LoginPayload): Promise<boolean> {
 /**
  * Create a new user account using the provided registration data.
  *
- * @param payload - Registration fields (expected: `email` and `password`)
- * @returns The created user's data: `id`, `email`, `is_active`, `is_verified`, and `is_superuser`
+ * @param payload - Email, username, and password.
+ * @returns The new account profile.
  * @throws Error if the registration request fails; message contains server `detail` when available
  */
 
-export async function handleSignup(
-	payload: RegisterPayload,
-): Promise<RegisterResponse> {
+export async function handleSignup(payload: RegisterPayload): Promise<Account> {
 	const response = await fetch(`${API_URL}/auth/register`, {
 		method: "POST",
 		headers: {
@@ -70,13 +96,11 @@ export async function handleSignup(
 		body: JSON.stringify(payload),
 	});
 
-	const data = await response.json();
-
 	if (!response.ok) {
-		throw new Error(data.detail || "Registration failed");
+		throw await responseError(response, "Registration failed");
 	}
 
-	return data as RegisterResponse;
+	return response.json();
 }
 
 /**
@@ -85,7 +109,7 @@ export async function handleSignup(
  * @returns The parsed JSON object representing the current user.
  * @throws Error when the request fails; the error message is the server's `detail` field when available.
  */
-export async function getCurrentUser() {
+export async function getCurrentUser(): Promise<Account> {
 	const response = await fetch(`${API_URL}/users/me`, {
 		method: "GET",
 		headers: {
@@ -96,9 +120,25 @@ export async function getCurrentUser() {
 
 	if (!response.ok) {
 		const data = await response.json().catch(() => ({}));
-		throw new Error(data.detail || "Fetching user failed");
+		throw new ApiRequestError(
+			data.detail || "Fetching user failed",
+			response.status,
+		);
 	}
 	return await response.json();
+}
+
+export async function updateUsername(username: string): Promise<Account> {
+	const response = await fetch(`${API_URL}/users/me`, {
+		method: "PATCH",
+		headers: { "Content-Type": "application/json" },
+		credentials: "include",
+		body: JSON.stringify({ username }),
+	});
+	if (!response.ok) {
+		throw await responseError(response, "Could not save your username.");
+	}
+	return response.json();
 }
 
 /**
@@ -125,4 +165,111 @@ export async function logoutUser() {
 		console.error("Error occurred while logoutUser", error);
 		throw error;
 	}
+}
+
+/** One saved post. `post_id` is the `posts.id` in Supabase. */
+export interface Bookmark {
+	post_id: string;
+	created_at: string;
+}
+
+/**
+ * The signed-in user's saved posts, newest first.
+ *
+ * @throws Error when the request fails, including when the session is no longer
+ * valid. The provider only calls this for a signed-in user, so a 401 must not
+ * be interpreted as a genuinely empty saved list.
+ */
+export async function listBookmarks(): Promise<Bookmark[]> {
+	const response = await fetch(`${API_URL}/bookmarks`, {
+		method: "GET",
+		headers: { "Content-Type": "application/json" },
+		credentials: "include",
+	});
+
+	if (!response.ok) {
+		const data = await response.json().catch(() => ({}));
+		throw new ApiRequestError(
+			response.status === 401
+				? "Your session expired. Sign in again to load saved posts."
+				: data.detail || "Fetching saved posts failed",
+			response.status,
+		);
+	}
+
+	return await response.json();
+}
+
+/**
+ * Save a post for the signed-in user. Idempotent on the server.
+ *
+ * @throws Error if the user is not signed in or the request fails.
+ */
+export async function saveBookmark(postId: string): Promise<void> {
+	const response = await fetch(`${API_URL}/bookmarks/${postId}`, {
+		method: "PUT",
+		credentials: "include",
+	});
+
+	if (!response.ok) {
+		throw new Error(
+			response.status === 401
+				? "Sign in to save posts"
+				: "Could not save this post",
+		);
+	}
+}
+
+/**
+ * Remove a post from the signed-in user's saved list. Idempotent on the server.
+ *
+ * @throws Error if the user is not signed in or the request fails.
+ */
+export async function removeBookmark(postId: string): Promise<void> {
+	const response = await fetch(`${API_URL}/bookmarks/${postId}`, {
+		method: "DELETE",
+		credentials: "include",
+	});
+
+	if (!response.ok) {
+		throw new Error(
+			response.status === 401
+				? "Sign in to manage saved posts"
+				: "Could not remove this post",
+		);
+	}
+}
+
+export interface LikeState {
+	count: number;
+	liked: boolean;
+}
+
+export async function getPostLikes(
+	postId: string,
+	signal: AbortSignal,
+): Promise<LikeState> {
+	const response = await fetch(`${API_URL}/likes/${postId}`, {
+		credentials: "include",
+		cache: "no-store",
+		signal,
+	});
+	if (!response.ok) {
+		throw await responseError(response, "Could not load likes.");
+	}
+	return response.json();
+}
+
+export async function setPostLike(
+	postId: string,
+	liked: boolean,
+): Promise<LikeState> {
+	const response = await fetch(`${API_URL}/likes/${postId}`, {
+		method: liked ? "PUT" : "DELETE",
+		credentials: "include",
+	});
+	if (!response.ok) {
+		throw await responseError(response, "Could not update your like.");
+	}
+	return response.json();
 }

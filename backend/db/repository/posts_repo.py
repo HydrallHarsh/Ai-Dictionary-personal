@@ -5,6 +5,18 @@ from backend.db.client import supabase
 # RPC, so the helpers that wrapped them are gone; add new ones in this pattern.
 
 
+def is_public_post(post_id: str) -> bool:
+    result = (
+        supabase.table("posts")
+        .select("id")
+        .eq("id", post_id)
+        .eq("is_old_post", False)
+        .limit(1)
+        .execute()
+    )
+    return bool(result.data)
+
+
 def get_post_by_id(post_id: str):
     """
     Docstring for get_post_by_id

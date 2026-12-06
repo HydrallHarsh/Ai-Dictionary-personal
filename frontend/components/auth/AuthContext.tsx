@@ -1,23 +1,26 @@
 "use client";
 
-import { getCurrentUser, handleSignup, loginUser, logoutUser } from "@/lib/api";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { useState, createContext, useContext, useEffect } from "react";
-
-interface User {
-	id: string;
-	email: string;
-	is_active: boolean;
-	is_superuser: boolean;
-	is_verified: boolean;
-}
+import {
+	type Account,
+	ApiRequestError,
+	getCurrentUser,
+	handleSignup,
+	loginUser,
+	logoutUser,
+	type RegisterPayload,
+	updateUsername,
+} from "@/lib/api";
 
 interface AuthContextType {
-	user: User | null;
+	user: Account | null;
 	loading: boolean;
-	loginAction: (email: string, password: string) => Promise<void>;
+	refreshSession: () => Promise<Account | null>;
+	loginAction: (identifier: string, password: string) => Promise<void>;
 	logoutAction: () => Promise<void>;
-	registerAction: (email: string, password: string) => Promise<void>;
+	registerAction: (payload: RegisterPayload) => Promise<void>;
+	setUsername: (username: string) => Promise<void>;
 }
 // Creating Auth Context
 const AuthContext = createContext<AuthContextType | null>(null);
@@ -26,49 +29,78 @@ const AuthContext = createContext<AuthContextType | null>(null);
  * Provides authentication state and actions to descendant components.
  *
  * Restores the current user on mount, and exposes `user`, `loading`,
- * `loginAction`, `logoutAction`, and `registerAction` through context.
+ * `refreshSession`, `loginAction`, `logoutAction`, and `registerAction` through
+ * context.
  *
  * @returns A React context provider element that supplies authentication state and actions to its children
  */
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-	const [user, setUser] = useState<User | null>(null);
+	const [user, setUser] = useState<Account | null>(null);
 	const [loading, setLoading] = useState(true);
+	const authGeneration = useRef(0);
 
 	useEffect(() => {
+		const generation = authGeneration.current;
+		let cancelled = false;
+		const isCurrent = () => !cancelled && authGeneration.current === generation;
+
 		const restoreSession = async () => {
 			try {
-				setLoading(true);
 				const currUser = await getCurrentUser();
-				setUser(currUser);
+				if (isCurrent()) setUser(currUser);
 			} catch {
 				// Silently fail - this is expected for users without an active session
-				setUser(null);
+				if (isCurrent()) setUser(null);
 			} finally {
-				setLoading(false);
+				if (isCurrent()) setLoading(false);
 			}
 		};
 		restoreSession();
+		return () => {
+			cancelled = true;
+		};
 	}, []);
 
-	async function loginAction(email: string, password: string) {
+	async function loginAction(identifier: string, password: string) {
+		let generation = authGeneration.current;
 		setLoading(true);
 		try {
 			console.log("loginAction called in AuthProvider");
 			await loginUser({
-				username: email,
+				username: identifier,
 				password: password,
 			});
+			generation = ++authGeneration.current;
 			const currUser = await getCurrentUser();
-			setUser(currUser);
+			if (authGeneration.current === generation) setUser(currUser);
 		} finally {
-			setLoading(false);
+			if (authGeneration.current === generation) setLoading(false);
+		}
+	}
+
+	async function refreshSession(): Promise<Account | null> {
+		const generation = authGeneration.current;
+		try {
+			const currUser = await getCurrentUser();
+			if (authGeneration.current !== generation) return null;
+			setUser(currUser);
+			return currUser;
+		} catch (error) {
+			if (authGeneration.current !== generation) return null;
+			if (error instanceof ApiRequestError && error.status === 401) {
+				setUser(null);
+				return null;
+			}
+			throw error;
 		}
 	}
 
 	async function logoutAction() {
 		try {
 			await logoutUser();
+			authGeneration.current += 1;
 			setUser(null);
+			setLoading(false);
 		} catch (error) {
 			toast.error(error instanceof Error ? error.message : "Logout failed");
 			console.error("Logout failed in AuthProvider", error);
@@ -76,19 +108,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 		}
 	}
 
-	async function registerAction(email: string, password: string) {
+	async function registerAction(payload: RegisterPayload) {
+		await handleSignup(payload);
 		try {
-			console.log("registerAction called in AuthProvider");
-			await handleSignup({ email, password });
-		} catch (error) {
-			toast.error(
-				error instanceof Error ? error.message : "Registration failed",
-			);
-			console.log("Registration failed in AuthProvider", error);
-			throw error;
-		}
-		try {
-			await loginAction(email, password);
+			await loginAction(payload.email, payload.password);
 		} catch (loginError) {
 			toast.error(
 				"Registration succeeded, but auto-login failed. Please log in manually.",
@@ -96,9 +119,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 			console.log("Auto-login failed after registration", loginError);
 		}
 	}
+
+	async function setUsername(username: string) {
+		const generation = authGeneration.current;
+		const updated = await updateUsername(username);
+		if (authGeneration.current === generation) {
+			setUser((current) => (current?.id === updated.id ? updated : current));
+		}
+	}
 	return (
 		<AuthContext.Provider
-			value={{ user, loading, loginAction, logoutAction, registerAction }}
+			value={{
+				user,
+				loading,
+				refreshSession,
+				loginAction,
+				logoutAction,
+				registerAction,
+				setUsername,
+			}}
 		>
 			{children}
 		</AuthContext.Provider>

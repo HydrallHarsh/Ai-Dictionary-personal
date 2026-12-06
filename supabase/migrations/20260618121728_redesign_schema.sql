@@ -6,6 +6,9 @@ ALTER Table raw_api_data
         Check (status in ('pending', 'processing', 'succeeded', 'skipped', 'failed')),
     Add Column retry_count int Default 0,
     Add Column last_error text,
+    -- Expiring ownership recovers committed claims even when their replies are lost.
+    Add Column claim_token uuid,
+    Add Column claim_expires_at timestamptz,
     Add Column source_type text
         Check (source_type in ('rss', 'api', 'scraper', 'other')),
     -- generic per-source signal bag (HN points/comments, GitHub stars, etc.).
@@ -61,6 +64,10 @@ Create table posts_v2(
     embedding vector(768),        -- Gemini gemini-embedding-001 truncated to 768 dims; powers dedup + related posts
     raw_item_id uuid references raw_api_data(id),
     likes_count int Default 0,
+    -- Carried forward from the old post_content.isoldpost column so the listing
+    -- query can continue excluding rows that were hidden before the redesign.
+    -- New posts never set this; the default keeps them visible.
+    is_old_post boolean Not Null Default false,
     created_at timestamptz Default now(),
     published_at timestamptz Default now()
 );
@@ -68,7 +75,7 @@ Create table posts_v2(
 -- This step is where we extract the JSONB content to table content
 
 Insert into posts_v2(
-    id, slug, title, summary, description, source_url, source_name, image_url, tags, likes_count, created_at, published_at
+    id, slug, title, summary, description, source_url, source_name, image_url, tags, likes_count, is_old_post, created_at, published_at
 )
 
 Select
@@ -85,10 +92,20 @@ Select
     pc.content ->> 'generated_image',
     Array[] :: text[],
     p.likescount,
-    p.upload_date,
-    Coalesce(p.approveddate, p.upload_date)
+    Coalesce(pc.isoldpost, false),   -- carry the hidden-post flag into the new schema
+    -- `upload_date` and `approveddate` are `timestamp without time zone`, so the
+    -- implicit cast into these `timestamptz` columns would interpret them using
+    -- whatever TimeZone the session applying this migration happens to have. The
+    -- pipeline wrote them with `now()` on a naive column under Supabase's default
+    -- UTC, and the frontend has always formatted them with `timeZone: 'UTC'`, so
+    -- UTC is the correct reading -- stated here rather than inherited from the
+    -- environment, or the same row lands on a different calendar day depending on
+    -- where the migration was applied from.
+    p.upload_date At Time Zone 'UTC',
+    Coalesce(p.approveddate, p.upload_date) At Time Zone 'UTC'
 from posts p
 JOIN post_content pc on pc.postid = p.postid;
+
 
 -- Need to do this to enforce not Null slug for newer posts
 ALTER TABLE posts_v2 ADD CONSTRAINT slug_required_for_new_posts
@@ -141,6 +158,8 @@ Create index on posts(slug);
 Create index on posts Using hnsw (embedding vector_cosine_ops);
 
 Create index on raw_api_data(status) where status = 'pending';
+Create Index raw_items_processing_expiry_idx
+    On raw_api_data(claim_expires_at) Where status = 'processing';
 
 -- One post per raw item. claim_pending_raw_items already stops two concurrent runs
 -- from processing the same row; this is the backstop for what it does not cover, such
@@ -158,17 +177,40 @@ Grant Select on table posts to authenticated;
 Grant Select, Insert, Update, Delete on table posts to service_role;
 
 
--- Atomically claim queue work so overlapping workers cannot process the same item.
-Create Or Replace Function public.claim_pending_raw_items(p_limit integer Default 20)
+-- Queue ownership and retry RPCs.
+-- Remove unfenced signatures so older clients cannot silently bypass leases.
+Drop Function If Exists public.claim_pending_raw_items(integer);
+Drop Function If Exists public.transition_raw_item_status(uuid, text, text, text);
+
+Create Or Replace Function public.claim_pending_raw_items(
+    p_limit integer, p_claim_token uuid, p_lease_seconds integer Default 300
+)
 Returns Setof public.raw_api_data
 Language plpgsql
 Security Definer
 Set search_path = public
 As $$
 Begin
+    If p_claim_token Is Null Or p_lease_seconds <= 0 Or p_lease_seconds Is Null Then
+        Raise Exception 'a claim token and positive lease duration are required';
+    End If;
     If Coalesce(p_limit, 0) <= 0 Then
         Return;
     End If;
+
+    -- Recover abandoned claims before selecting work. A live lease is preserved;
+    -- NULL expiry covers claims left by workers predating leases.
+    With abandoned As (
+        Select item.id From public.raw_api_data As item
+        Where item.status = 'processing'
+          And (item.claim_expires_at Is Null Or item.claim_expires_at <= clock_timestamp())
+        Order By item.claim_expires_at Nulls First, item.id
+        For Update Skip Locked Limit 100
+    )
+    Update public.raw_api_data As item
+    Set status = 'pending', claim_token = Null, claim_expires_at = Null,
+        last_error = 'recovered expired processing claim'
+    From abandoned Where item.id = abandoned.id;
 
     Return Query
     With candidates As (
@@ -181,7 +223,9 @@ Begin
     )
     Update public.raw_api_data As item
     Set status = 'processing',
-        last_error = Null
+        last_error = Null,
+        claim_token = p_claim_token,
+        claim_expires_at = clock_timestamp() + make_interval(secs => p_lease_seconds)
     From candidates
     Where item.id = candidates.id
       And item.status = 'pending'
@@ -190,12 +234,35 @@ End;
 $$;
 
 
--- Require every terminal update to observe the state established by the claim.
+Create Or Replace Function public.renew_raw_item_claim(
+    p_raw_id uuid, p_claim_token uuid
+)
+Returns boolean
+Language plpgsql
+Security Definer
+Set search_path = public
+As $$
+Declare
+    updated_rows integer;
+Begin
+    Update public.raw_api_data
+    Set claim_expires_at = clock_timestamp() + interval '5 minutes'
+    Where id = p_raw_id And status = 'processing' And claim_token = p_claim_token
+      And claim_expires_at > clock_timestamp();
+    Get Diagnostics updated_rows = Row_Count;
+    Return updated_rows = 1;
+End;
+$$;
+
+
+-- Require the live owner for processing transitions and count deterministic attempts.
 Create Or Replace Function public.transition_raw_item_status(
     p_raw_id uuid,
     p_expected_status text,
     p_new_status text,
-    p_error text Default Null
+    p_error text Default Null,
+    p_claim_token uuid Default Null,
+    p_increment_retry boolean Default false
 )
 Returns boolean
 Language plpgsql
@@ -212,25 +279,215 @@ Begin
     If p_new_status Not In ('pending', 'processing', 'succeeded', 'skipped', 'failed') Then
         Raise Exception 'invalid new raw item status: %', p_new_status;
     End If;
+    If p_expected_status = 'processing' And p_claim_token Is Null Then
+        Raise Exception 'a processing transition requires its claim token';
+    End If;
+    If p_increment_retry And p_new_status Not In ('pending', 'failed') Then
+        Raise Exception 'attempt counts may only increment on pending or failed';
+    End If;
 
     Update public.raw_api_data
     Set status = p_new_status,
         last_error = p_error,
+        claim_expires_at = Null,
         retry_count = Case
-            When p_new_status = 'failed' Then Coalesce(retry_count, 0) + 1
+            When p_new_status = 'failed' Or p_increment_retry Then Coalesce(retry_count, 0) + 1
             Else retry_count
         End
     Where id = p_raw_id
-      And status = p_expected_status;
+      And status = p_expected_status
+      And (p_expected_status <> 'processing' Or (
+          claim_token = p_claim_token And claim_expires_at > clock_timestamp()
+      ));
 
+    -- Keep the last token after settlement so lost replies can be verified.
     Get Diagnostics updated_rows = Row_Count;
     Return updated_rows = 1;
 End;
 $$;
 
 
-Revoke All On Function public.claim_pending_raw_items(integer) From Public, anon, authenticated;
-Revoke All On Function public.transition_raw_item_status(uuid, text, text, text) From Public, anon, authenticated;
+-- Fence publication in the database, including the gap after a worker's renewal.
+-- Lock first and check the lease after any lock wait. Recovery cannot reclaim the
+-- raw item between this ownership check and the post insert in this transaction.
+Create Or Replace Function public.insert_claimed_post(
+    p_raw_id uuid, p_claim_token uuid, p_post jsonb
+)
+Returns uuid
+Language plpgsql
+Security Definer
+Set search_path = public
+As $$
+Declare
+    item public.raw_api_data%rowtype;
+    post public.posts%rowtype;
+Begin
+    Select * Into item From public.raw_api_data
+    Where id = p_raw_id For Update;
 
-Grant Execute On Function public.claim_pending_raw_items(integer) To service_role;
-Grant Execute On Function public.transition_raw_item_status(uuid, text, text, text) To service_role;
+    If Not Found Or p_claim_token Is Null
+      Or item.status Is Distinct From 'processing'
+      Or item.claim_token Is Distinct From p_claim_token
+      Or item.claim_expires_at Is Null
+      Or item.claim_expires_at <= clock_timestamp() Then
+        Raise Exception 'raw item claim is no longer owned' Using errcode = '55000';
+    End If;
+
+    Select * Into post From jsonb_populate_record(Null::public.posts, p_post);
+    Insert Into public.posts (
+        id, slug, title, summary, description, source_url, source_name,
+        image_url, tags, difficulty, read_time, embedding, raw_item_id, likes_count
+    ) Values (
+        post.id, post.slug, post.title, post.summary, post.description,
+        post.source_url, post.source_name, post.image_url, post.tags,
+        post.difficulty, post.read_time, post.embedding, p_raw_id, 0
+    );
+    Return post.id;
+End;
+$$;
+
+
+Revoke All On Function public.claim_pending_raw_items(integer, uuid, integer) From Public, anon, authenticated;
+Revoke All On Function public.renew_raw_item_claim(uuid, uuid) From Public, anon, authenticated;
+Revoke All On Function public.transition_raw_item_status(uuid, text, text, text, uuid, boolean) From Public, anon, authenticated;
+Revoke All On Function public.insert_claimed_post(uuid, uuid, jsonb) From Public, anon, authenticated;
+
+Grant Execute On Function public.claim_pending_raw_items(integer, uuid, integer) To service_role;
+Grant Execute On Function public.renew_raw_item_claim(uuid, uuid) To service_role;
+Grant Execute On Function public.transition_raw_item_status(uuid, text, text, text, uuid, boolean) To service_role;
+Grant Execute On Function public.insert_claimed_post(uuid, uuid, jsonb) To service_role;
+
+
+-- Aggregate-only pipeline figures for the public landing page.
+--
+-- `raw_api_data` has RLS on and no read policy, and should keep it that way: the
+-- rows carry scraped article bodies, source URLs and triage failure text, none of
+-- which belongs on a public page. But the landing page's entire claim — "we read
+-- N, we kept M" — is counted from that table. This function is the seam. Security
+-- Definer so it can count rows the caller cannot see; returning a single jsonb of
+-- aggregates so nothing row-level can escape through it. It is the only object
+-- granted to anon that reads raw_api_data at all.
+--
+-- search_path is emptied rather than set to `public` as the queue service_role
+-- functions above do. Those are reachable only by a trusted role; this one is
+-- reachable by anyone with the publishable key, so every name it resolves is
+-- spelled out and none of them can be shadowed by a schema the caller controls.
+Create Or Replace Function public.pipeline_stats()
+Returns jsonb
+Language sql
+Stable
+Security Definer
+Set search_path = ''
+As $$
+    With cohort As (
+        Select
+            item.id,
+            item.status,
+            item.source_name,
+            -- UTC wall clock. Bucket edges must not drift with the server's
+            -- TimeZone setting, and the page labels them in UTC.
+            item.created_at At Time Zone 'UTC' As read_at
+        From public.raw_api_data As item
+        -- The redesign stamped every pre-existing row 'skipped'/'pre-queue backlog'
+        -- so the new run loop would leave it alone. Those are reads this pipeline
+        -- never made, so they are not throughput. `Is Not Distinct From` because a
+        -- NULL status would otherwise make the whole predicate NULL and silently
+        -- drop a live row.
+        Where Not (
+            item.status Is Not Distinct From 'skipped'
+            And item.last_error Is Not Distinct From 'pre-queue backlog'
+        )
+    ),
+    scored As (
+        Select
+            cohort.read_at,
+            cohort.source_name,
+            -- 'pending' and 'processing' are in flight: read, but not yet judged.
+            -- They are excluded from the keep rate's denominator rather than
+            -- counted as rejections.
+            (cohort.status In ('succeeded', 'skipped', 'failed')) As is_resolved,
+            Exists (
+                Select 1
+                From public.posts As post
+                Where post.raw_item_id = cohort.id
+            ) As is_kept
+        From cohort
+    ),
+    span As (
+        Select
+            Min(scored.read_at) As first_read,
+            Max(scored.read_at) As last_read,
+            -- Weekly while the history is short; a three-column monthly axis is
+            -- not a trend. Decided here, and reported back as `granularity` so
+            -- the chart labels cannot disagree with the buckets they label.
+            Case
+                When Max(scored.read_at) - Min(scored.read_at) < Interval '70 days'
+                    Then 'week'
+                Else 'month'
+            End As granularity
+        From scored
+    ),
+    edges As (
+        Select
+            span.granularity,
+            Generate_Series(
+                Date_Trunc(span.granularity, span.first_read),
+                Date_Trunc(span.granularity, span.last_read),
+                ('1 ' || span.granularity)::interval
+            ) As bucket_start
+        From span
+        Where span.first_read Is Not Null
+    ),
+    buckets As (
+        -- Left join so an idle week still produces a row. Dropping empty buckets
+        -- would compress the axis and make a gap look like continuous operation.
+        Select
+            edges.bucket_start,
+            edges.granularity,
+            Count(scored.read_at) As n_read,
+            Count(*) Filter (Where scored.is_kept) As n_kept,
+            Count(*) Filter (Where scored.is_resolved) As n_resolved
+        From edges
+        Left Join scored
+            On Date_Trunc(edges.granularity, scored.read_at) = edges.bucket_start
+        Group By edges.bucket_start, edges.granularity
+    )
+    Select jsonb_build_object(
+        'articles_read', (Select Count(*) From scored),
+        'entries_kept', (Select Count(*) Filter (Where scored.is_kept) From scored),
+        'resolved', (Select Count(*) Filter (Where scored.is_resolved) From scored),
+        'sources', (Select Count(Distinct scored.source_name) From scored),
+        -- Formatted here rather than left to jsonb's timestamp rendering, which
+        -- follows the session's DateStyle. The client parses these.
+        'first_run', (
+            Select To_Char(span.first_read, 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') From span
+        ),
+        'last_run', (
+            Select To_Char(span.last_read, 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') From span
+        ),
+        'granularity', (Select span.granularity From span),
+        'buckets', Coalesce(
+            (
+                Select jsonb_agg(
+                    jsonb_build_object(
+                        'start', To_Char(buckets.bucket_start, 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+                        'read', buckets.n_read,
+                        'kept', buckets.n_kept,
+                        'resolved', buckets.n_resolved,
+                        -- The window is still open, so its volume is not yet
+                        -- comparable to a closed one's.
+                        'partial', (
+                            buckets.bucket_start + ('1 ' || buckets.granularity)::interval
+                        ) > (Now() At Time Zone 'UTC')
+                    )
+                    Order By buckets.bucket_start
+                )
+                From buckets
+            ),
+            '[]'::jsonb
+        )
+    );
+$$;
+
+Revoke All On Function public.pipeline_stats() From Public;
+Grant Execute On Function public.pipeline_stats() To anon, authenticated, service_role;

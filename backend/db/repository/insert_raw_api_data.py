@@ -6,6 +6,9 @@ def normalize(item):
         "source_name": item.get("source_name"),
         "website": item.get("website") or item.get("url"),
         "description": item.get("description") or item.get("content"),
+        "content": item.get("content"),
+        "metadata": item.get("metadata") or None,
+        "source_type": item.get("source_type"),
         "title": item.get("title"),
         "created_at": item.get("created_at") or item.get("post_created_at"),
     }

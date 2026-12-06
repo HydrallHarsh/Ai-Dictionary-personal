@@ -15,6 +15,12 @@ logger = logging.getLogger(__name__)
 BUCKET = "post-images"
 
 
+def find_published_post(raw_item_id: str) -> str | None:
+    """Reconcile a prior publication before running provider gates again."""
+    response = supabase.table("posts").select("id").eq("raw_item_id", raw_item_id).limit(1).execute()
+    return response.data[0]["id"] if response.data else None
+
+
 def _upload_image(
     image_data: bytes | None, post_id: str
 ) -> tuple[str | None, str | None]:
@@ -94,6 +100,11 @@ def insert_cleaned_data(state: dict) -> str:
     if not isinstance(description, str) or not description.strip():
         raise ValueError("cannot insert post: description is empty")
 
+    raw_item_id = state.get("raw_id")
+    claim_token = state.get("claim_token")
+    if not raw_item_id or not claim_token:
+        raise ValueError("cannot insert post: raw item ID and claim token are required")
+
     post_id = str(uuid.uuid4())
     image_url, uploaded_path = _upload_image(state.get("generated_image"), post_id)
 
@@ -111,12 +122,15 @@ def insert_cleaned_data(state: dict) -> str:
         "read_time": state.get("read_time"),
         # The dedup embedding also powers related-post lookup.
         "embedding": state.get("embedding"),
-        "raw_item_id": state.get("raw_id"),
+        "raw_item_id": raw_item_id,
         "likes_count": 0,
     }
 
     try:
-        supabase.table("posts").insert(row).execute()
+        supabase.rpc(
+            "insert_claimed_post",
+            {"p_raw_id": raw_item_id, "p_claim_token": claim_token, "p_post": row},
+        ).execute()
     except Exception as insert_error:
         try:
             existing_id = _existing_post_id(post_id, row["raw_item_id"])
