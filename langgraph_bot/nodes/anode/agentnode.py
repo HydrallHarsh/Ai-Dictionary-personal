@@ -1,6 +1,6 @@
 import logging
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import HumanMessage
 
 from langgraph_bot.agents.description_agent import agent
 from langgraph_bot.agents.summaryagent import s_agent
@@ -95,11 +95,4 @@ def description_agent_node(state: State):
     except Exception as error:
         if is_deterministic_provider_error(error):
             raise_provider_error(error, "Description input exceeds provider limits")
-        logger.exception("description agent invocation failed")
-        return {
-            "messages": [
-                AIMessage(
-                    content=f"the agent can not perform this action due to error {error}"
-                )
-            ],
-        }
+        raise

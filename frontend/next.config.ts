@@ -15,6 +15,10 @@ if (!supabaseHost) {
 }
 
 const nextConfig: NextConfig = {
+	async rewrites() {
+		const api = process.env.RENDER_API_URL?.trim().replace(/\/+$/, "");
+		return api ? [{ source: "/api/:path*", destination: `${api}/:path*` }] : [];
+	},
 	images: {
 		// Local IPs are rejected by the optimizer unless this is on, so without it
 		// the 127.0.0.1 entry below is inert and dev images 400. It stays off

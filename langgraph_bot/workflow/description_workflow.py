@@ -1,5 +1,8 @@
-from langgraph.graph import END, START, StateGraph
 from pathlib import Path
+
+from groq import RateLimitError
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import RetryPolicy
 
 from langgraph_bot.agentschema.stateschema import State
 from langgraph_bot.nodes.anode.agentnode import description_agent_node
@@ -10,7 +13,14 @@ from langgraph_bot.nodes.tnode.description_tool_node import (
 
 desc = StateGraph(state_schema=State)
 # desc.set_entry_point(START)
-desc.add_node("description_agent", description_agent_node)
+# Allow one full token quota window after the SDK exhausts its retries.
+desc.add_node(
+    "description_agent",
+    description_agent_node,
+    retry_policy=RetryPolicy(
+        initial_interval=60.0, max_attempts=2, retry_on=RateLimitError
+    ),
+)
 # desc.add_node("arxiv_node", arxiv_node) # Need to remove this right now due to arxiv api "Rate Exceeded" error (Not our error but arxiv's). We can add it back once the issue is resolved.
 desc.add_node("parser_tool", pdf_parsing_node)
 desc.add_node("tavily_tool", tavily_node)
