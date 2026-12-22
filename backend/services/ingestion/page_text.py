@@ -117,36 +117,77 @@ def _decode(body: bytes, encoding: str | None) -> str:
         return body.decode("utf-8", errors="replace")
 
 
+class _Cancel:
+    """Lets the caller stop a fetch running in another thread.
+
+    httpcore reports each new TCP connection through its `trace` hook; we keep
+    that socket so `cancel()` can shut it down, which makes a read blocked in the
+    worker fail at once and frees the connection.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self.cancelled = False
+
+    def trace(self, event_name: str, info: dict) -> None:
+        if event_name != "connection.connect_tcp.complete":
+            return
+        stream = info.get("return_value")
+        sock = stream.get_extra_info("socket") if stream is not None else None
+        with self._lock:
+            self._sock = sock
+            if self.cancelled:
+                self._shutdown()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled = True
+            self._shutdown()
+
+    def _shutdown(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 def _download(url: str, headers: dict, *, html_only: bool) -> str | None:
     """GET `url` within every bound above; return the decoded body or None.
 
     httpx's timeouts only bound each single network wait, and DNS lookups have
-    none, so a server sending headers a byte at a time (or a slow resolver) could
-    hold one fetch open far past the deadline. The fetch therefore runs in a
-    daemon thread and we stop waiting for it at the deadline: the caller moves on,
-    and the abandoned thread ends on its own per-wait timeout (or with the
-    process, since it is a daemon) without holding up the run.
+    none, so a server sending headers a byte at a time could hold one fetch open
+    far past the deadline. The fetch therefore runs in a daemon thread. At the
+    deadline we stop waiting and cancel it: its socket is shut down, so a blocked
+    read fails at once, and it starts no further redirect hop. A DNS lookup can't
+    be interrupted, but it ends on the system resolver's own timeout and the
+    worker then stops before connecting.
     """
     if _budget_left() <= 0:
         return None
     budget = min(FETCH_DEADLINE_SECONDS, _budget_left())
     deadline = time.monotonic() + budget
+    cancel = _Cancel()
     result: list[str | None] = [None]
 
     def work() -> None:
-        result[0] = _download_now(url, headers, html_only=html_only, deadline=deadline)
+        result[0] = _download_now(
+            url, headers, html_only=html_only, deadline=deadline, cancel=cancel
+        )
 
     worker = threading.Thread(target=work, daemon=True, name="page-fetch")
     worker.start()
     worker.join(budget)
     if worker.is_alive():
+        cancel.cancel()
         logger.info("page fetch abandoned for %s: deadline passed", url)
         return None
     return result[0]
 
 
 def _download_now(
-    url: str, headers: dict, *, html_only: bool, deadline: float
+    url: str, headers: dict, *, html_only: bool, deadline: float, cancel: _Cancel
 ) -> str | None:
     """The fetch itself; `_download` bounds its total time."""
     origin = urlsplit(url).hostname
@@ -161,6 +202,8 @@ def _download_now(
         ) as client:
             for _ in range(MAX_REDIRECTS + 1):
                 ip = _resolve_public(url)
+                if cancel.cancelled:
+                    return None
                 if ip is None:
                     logger.info("page fetch refused for %s: not a public address", url)
                     return None
@@ -170,6 +213,7 @@ def _download_now(
                     hop_headers.pop("Authorization", None)
                 pinned_url, host_header, extensions = _pinned_request(url, ip)
                 hop_headers.update(host_header)
+                extensions["trace"] = cancel.trace
 
                 with client.stream(
                     "GET", pinned_url, headers=hop_headers, extensions=extensions
