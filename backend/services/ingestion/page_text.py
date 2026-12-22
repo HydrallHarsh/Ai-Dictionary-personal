@@ -6,8 +6,9 @@ title, which is where invented details come from. These helpers fill
 `RawData.content` at ingestion time so every downstream step has real text.
 
 The URLs come from third parties (any Hacker News submitter, any feed), so every
-fetch is bounded: public http(s) destinations only, checked again on each
-redirect and connected to by the checked address; a byte cap and a per-fetch deadline; and one time budget for the whole
+fetch is bounded: public http(s) destinations only, checked again on each redirect
+and connected to by the checked address; a byte cap; one deadline for the whole
+fetch (DNS, headers, redirects and body); and one time budget for the whole
 ingestion run, so enrichment can never keep the healthy sources from being queued.
 
 Both helpers are non-raising: on any failure they return None, and the item is
@@ -18,6 +19,7 @@ import ipaddress
 import logging
 import os
 import socket
+import threading
 import time
 from urllib.parse import urljoin, urlsplit
 
@@ -116,10 +118,37 @@ def _decode(body: bytes, encoding: str | None) -> str:
 
 
 def _download(url: str, headers: dict, *, html_only: bool) -> str | None:
-    """GET `url` within every bound above; return the decoded body or None."""
+    """GET `url` within every bound above; return the decoded body or None.
+
+    httpx's timeouts only bound each single network wait, and DNS lookups have
+    none, so a server sending headers a byte at a time (or a slow resolver) could
+    hold one fetch open far past the deadline. The fetch therefore runs in a
+    daemon thread and we stop waiting for it at the deadline: the caller moves on,
+    and the abandoned thread ends on its own per-wait timeout (or with the
+    process, since it is a daemon) without holding up the run.
+    """
     if _budget_left() <= 0:
         return None
-    deadline = time.monotonic() + min(FETCH_DEADLINE_SECONDS, _budget_left())
+    budget = min(FETCH_DEADLINE_SECONDS, _budget_left())
+    deadline = time.monotonic() + budget
+    result: list[str | None] = [None]
+
+    def work() -> None:
+        result[0] = _download_now(url, headers, html_only=html_only, deadline=deadline)
+
+    worker = threading.Thread(target=work, daemon=True, name="page-fetch")
+    worker.start()
+    worker.join(budget)
+    if worker.is_alive():
+        logger.info("page fetch abandoned for %s: deadline passed", url)
+        return None
+    return result[0]
+
+
+def _download_now(
+    url: str, headers: dict, *, html_only: bool, deadline: float
+) -> str | None:
+    """The fetch itself; `_download` bounds its total time."""
     origin = urlsplit(url).hostname
 
     try:
