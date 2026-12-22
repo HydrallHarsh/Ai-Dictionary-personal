@@ -152,7 +152,13 @@ def _download_now(
     origin = urlsplit(url).hostname
 
     try:
-        with httpx.Client(timeout=_TIMEOUT, follow_redirects=False) as client:
+        # trust_env=False: no proxy from the environment. Through an HTTP proxy,
+        # httpcore verifies TLS against the pinned IP instead of `sni_hostname`, and
+        # the proxy would resolve names itself, so pinning only holds on a direct
+        # connection. The ingestion runner doesn't use a proxy.
+        with httpx.Client(
+            timeout=_TIMEOUT, follow_redirects=False, trust_env=False
+        ) as client:
             for _ in range(MAX_REDIRECTS + 1):
                 ip = _resolve_public(url)
                 if ip is None:
