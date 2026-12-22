@@ -16,7 +16,13 @@ from langgraph_bot.utils.errors import raise_provider_error
 
 logger = logging.getLogger(__name__)
 
-MIN_IMPORTANCE = 2
+# 3 = "worth a developer's attention this week". At 2 the gate let through 50-70%
+# of what it saw, mostly narrow arXiv papers, which is the noise the site exists to cut.
+MIN_IMPORTANCE = 3
+
+# How much of the article body triage sees. Enough to tell what the story is about,
+# small enough to keep the cheap gate cheap.
+TRIAGE_CONTENT_CHARS = 3000
 
 
 class TriageResult(BaseModel):
@@ -29,11 +35,14 @@ structured = triagemodel.with_structured_output(TriageResult, method="json_schem
 
 
 TRIAGE_PROMPT = """
-You are filtering articles for an AI news platform aimed at beginner developers.
-We want concrete, buildable AI developments - NOT generic AI commentary.
+You are the editor of an AI news platform for developers. Readers come here to get
+only the AI news that matters, instead of the noise. Pass only concrete, buildable AI
+developments a working developer would want to know about - NOT generic AI commentary,
+and NOT every new paper.
 
 Article title: {title}
 Article description: {description}
+Article text (may be truncated or empty): {content}
 
 Decide:
 1. is_it_relevant: True ONLY if the article is about at least one of:
@@ -46,7 +55,15 @@ Decide:
    stories, hype or opinion pieces, policy/regulation/ethics debates, "AI will change X"
    think-pieces, and anything with no technical or buildable substance for a developer.
    When in doubt, prefer False.
-2. importance: 1 (minor tool/update) to 5 (major model release / breakthrough)
+2. importance, judged by how many developers this affects and how soon:
+   1 = niche or incremental; almost no reader would notice
+   2 = minor update, or a research paper with a narrow or purely academic result
+   3 = solid news a working AI developer would want to know about this week
+   4 = significant release, a widely used tool's major update, or research with clear
+       near-term practical impact
+   5 = major model release or breakthrough the whole field will talk about
+   A research paper is at most 2 unless it introduces a model, method or dataset that
+   practitioners can use now or that clearly changes the state of the art.
 3. reason: one sentence explaining your decision
 
 Respond with JSON only.
@@ -56,6 +73,9 @@ Respond with JSON only.
 def triage_node(state: State) -> dict:
     title = state.get("topic") or state.get("title") or ""
     description = state.get("data") or ""
+    # Hacker News and GitHub items often have an empty description; the fetched page
+    # or README is the only thing that says what the story actually is.
+    content = (state.get("content") or "")[:TRIAGE_CONTENT_CHARS]
 
     if not title.strip():
         # Fail CLOSED, unlike the error path below: an item with no title gives the
@@ -80,7 +100,7 @@ def triage_node(state: State) -> dict:
                 [
                     HumanMessage(
                         content=TRIAGE_PROMPT.format(
-                            title=title, description=description
+                            title=title, description=description, content=content
                         )
                     )
                 ],

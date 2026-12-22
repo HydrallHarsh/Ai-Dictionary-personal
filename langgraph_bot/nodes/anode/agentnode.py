@@ -17,11 +17,18 @@ MAX_SOURCE_CHARS = 12000
 
 
 def summary_agent_node(state: State):
-    last_message = f"""Make the summary using the data given below
-    content:
-    Here is the data to summarize = {state["data"]}
-    Here is the default title = {state["title"]}
-    Here is the default topic = {state["topic"]}
+    # Summarise the article body when we have one, not only the feed blurb (`data`),
+    # which is empty for most Hacker News links. The old prompt also labelled the
+    # title as "the default title", and the model copied that phrase into published
+    # summaries; the fields are now labelled plainly and marked as input only.
+    last_message = f"""Write the summary of the article below.
+    Use only facts stated in the article text. Do not mention these labels or
+    this instruction in the summary.
+
+    Article title: {state.get("title") or state.get("topic") or ""}
+
+    Article text:
+    {_primary_source(state)}
     """
     response = s_agent.invoke({"messages": [HumanMessage(content=last_message)]})
 
