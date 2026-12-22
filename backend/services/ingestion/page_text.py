@@ -120,9 +120,10 @@ def _decode(body: bytes, encoding: str | None) -> str:
 class _Cancel:
     """Lets the caller stop a fetch running in another thread.
 
-    httpcore reports each new TCP connection through its `trace` hook; we keep
-    that socket so `cancel()` can shut it down, which makes a read blocked in the
-    worker fail at once and frees the connection.
+    httpcore reports each new TCP connection through its `trace` hook. We keep a
+    duplicate of that socket: for https, httpcore wraps the original for TLS and
+    detaches it, but the duplicate still refers to the same connection. Shutting
+    it down makes a read blocked in the worker (plain or TLS) fail at once.
     """
 
     def __init__(self) -> None:
@@ -135,8 +136,11 @@ class _Cancel:
             return
         stream = info.get("return_value")
         sock = stream.get_extra_info("socket") if stream is not None else None
+        if sock is None:
+            return
         with self._lock:
-            self._sock = sock
+            self._close()
+            self._sock = sock.dup()
             if self.cancelled:
                 self._shutdown()
 
@@ -145,12 +149,22 @@ class _Cancel:
             self.cancelled = True
             self._shutdown()
 
+    def release(self) -> None:
+        """Close our duplicate once the fetch is over (cancelled or not)."""
+        with self._lock:
+            self._close()
+
     def _shutdown(self) -> None:
         if self._sock is not None:
             try:
                 self._sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+
+    def _close(self) -> None:
+        if self._sock is not None:
+            self._sock.close()
+            self._sock = None
 
 
 def _download(url: str, headers: dict, *, html_only: bool) -> str | None:
@@ -161,8 +175,9 @@ def _download(url: str, headers: dict, *, html_only: bool) -> str | None:
     far past the deadline. The fetch therefore runs in a daemon thread. At the
     deadline we stop waiting and cancel it: its socket is shut down, so a blocked
     read fails at once, and it starts no further redirect hop. A DNS lookup can't
-    be interrupted, but it ends on the system resolver's own timeout and the
-    worker then stops before connecting.
+    be interrupted, but it ends on the system resolver's own timeout (glibc: 5 s
+    per try, 2 tries per nameserver, at most 3 nameservers) and the worker then
+    stops before connecting.
     """
     if _budget_left() <= 0:
         return None
@@ -179,11 +194,13 @@ def _download(url: str, headers: dict, *, html_only: bool) -> str | None:
     worker = threading.Thread(target=work, daemon=True, name="page-fetch")
     worker.start()
     worker.join(budget)
-    if worker.is_alive():
+    timed_out = worker.is_alive()
+    if timed_out:
         cancel.cancel()
         logger.info("page fetch abandoned for %s: deadline passed", url)
-        return None
-    return result[0]
+        worker.join(1)  # a shut-down socket ends the worker almost at once
+    cancel.release()
+    return None if timed_out else result[0]
 
 
 def _download_now(
