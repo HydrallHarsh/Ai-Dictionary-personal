@@ -1,4 +1,5 @@
 from ..base import SourceAdapter, RawData
+from ..page_text import fetch_github_readme
 from datetime import datetime, timezone, timedelta
 import httpx
 import os
@@ -59,6 +60,9 @@ class GithubTrendingAdapter(SourceAdapter):
                             source_url=repo["html_url"],
                             source_name=self.source_name,
                             source_type=self.source_type,
+                            # The one-line repo description says almost nothing;
+                            # the README says what the project does and how to use it.
+                            content=fetch_github_readme(repo["full_name"]),
                             engagement_meta={
                                 "stars": repo.get("stargazers_count", 0),
                                 "created_at": repo.get("created_at"),

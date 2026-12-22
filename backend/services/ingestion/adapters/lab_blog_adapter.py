@@ -1,5 +1,6 @@
 from ..base import SourceAdapter, RawData
 from ..feed_utils import entry_title_link, fetch_feed
+from ..page_text import fetch_page_text
 import logging
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
@@ -13,8 +14,8 @@ LOOKBACK_DAYS = 2  # ingestion runs daily; 2-day window (with a 1-day overlap) g
 
 def _extract_content(entry) -> str | None:
     """Return the full article body if the feed shipped it (RSS content:encoded),
-    else None. Many lab feeds only send a summary — that's fine, generation
-    re-fetches from source_url later. This is a free win when the body is present."""
+    else None. Many lab feeds only send a summary; for those, fetch() reads the
+    post page itself (nothing downstream re-fetches source_url)."""
     content = entry.get("content")
     if content:
         # feedparser exposes content:encoded as a list of {'value': ...} dicts
@@ -121,7 +122,7 @@ class LabBlogAdapter(SourceAdapter):
                         source_url=link,
                         source_name=lab_name,
                         source_type=self.source_type,
-                        content=_extract_content(entry),
+                        content=_extract_content(entry) or fetch_page_text(link),
                     )
                 )
         return items

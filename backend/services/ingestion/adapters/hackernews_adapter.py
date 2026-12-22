@@ -1,4 +1,5 @@
 from ..base import SourceAdapter, RawData
+from ..page_text import fetch_page_text
 import httpx
 import logging
 import time
@@ -9,13 +10,13 @@ logger = logging.getLogger(__name__)
 # search per term and merging the results. Every term is AI-anchored on purpose:
 # an unqualified "Funding" or "Releases" search returns the whole front page, which
 # is what the unfiltered version was already doing.
+# "AI funding" and "AI raised" were dropped: they only ever surfaced funding rounds,
+# which triage is told to reject, so every hit was a wasted queue slot.
 SEARCH_QUERIES = [
     "LLM",
     "AI agent",
     "language model",
     "AI",
-    "AI funding",
-    "AI raised",
     "AI release",
 ]
 
@@ -76,9 +77,13 @@ class HackerNewsAdapter(SourceAdapter):
                 seen_urls.add(url)
 
                 # Only real content goes in description. Most HN stories are
-                # link posts with no body text, so this will often be empty —
-                # that's honest, not a bug. Triage works off title alone in that case.
+                # link posts with no body text, so this will often be empty.
                 description = hit.get("story_text") or ""
+
+                # The linked article is the actual story. Without it, triage and the
+                # summary only ever see a headline. None if the page can't be read
+                # (PDF, paywall, JS-only page); the item is still queued.
+                content = fetch_page_text(url)
 
                 items.append(
                     RawData(
@@ -87,6 +92,7 @@ class HackerNewsAdapter(SourceAdapter):
                         source_url=url,
                         source_name=self.source_name,
                         source_type=self.source_type,
+                        content=content,
                         engagement_meta={
                             "points": hit.get("points", 0),
                             "num_comments": hit.get("num_comments", 0),

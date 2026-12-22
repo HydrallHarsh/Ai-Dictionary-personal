@@ -18,17 +18,21 @@ import logging
 from backend.db.repository.raw_repo import upsert_raw_items
 from backend.services.ingestion.base import RawData
 
-from .adapters.arxiv_adapter import ArxivAdapter
 from .adapters.github_trending_adapter import GithubTrendingAdapter
 from .adapters.hackernews_adapter import HackerNewsAdapter
+from .adapters.hf_daily_papers_adapter import HuggingFaceDailyPapersAdapter
 from .adapters.lab_blog_adapter import LabBlogAdapter
 
 logger = logging.getLogger(__name__)
 
 # Only Tier 1 sources. Each adapter's fetch() is contractually non-raising (returns []
 # on failure), so one broken source never takes down the whole run.
+#
+# Research comes from Hugging Face Daily Papers (community-upvoted, capped) instead of
+# the raw arXiv feed, which queued the 20 newest papers every day regardless of
+# whether anyone cared. ArxivAdapter is kept in adapters/ in case it's needed again.
 ADAPTERS = [
-    ArxivAdapter(),
+    HuggingFaceDailyPapersAdapter(),
     LabBlogAdapter(),
     HackerNewsAdapter(),
     GithubTrendingAdapter(),
