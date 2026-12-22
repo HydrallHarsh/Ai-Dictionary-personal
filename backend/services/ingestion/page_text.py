@@ -7,7 +7,7 @@ title, which is where invented details come from. These helpers fill
 
 The URLs come from third parties (any Hacker News submitter, any feed), so every
 fetch is bounded: public http(s) destinations only, checked again on each
-redirect; a byte cap and a per-fetch deadline; and one time budget for the whole
+redirect and connected to by the checked address; a byte cap and a per-fetch deadline; and one time budget for the whole
 ingestion run, so enrichment can never keep the healthy sources from being queued.
 
 Both helpers are non-raising: on any failure they return None, and the item is
@@ -66,25 +66,44 @@ def _budget_left() -> float:
     return _run_deadline - time.monotonic()
 
 
-def _is_public_destination(url: str) -> bool:
-    """True only for http(s) URLs whose host resolves solely to public addresses.
+def _resolve_public(url: str) -> str | None:
+    """Return one public IP for an http(s) URL's host, or None to refuse it.
 
-    Blocks loopback, private, link-local (cloud metadata), multicast and reserved
-    ranges, so a submitted link or a redirect can't point the runner at an
-    internal service. Checked on every hop because redirects are followed by hand.
+    Refuses the URL if any address the host resolves to is loopback, private,
+    link-local (cloud metadata), multicast or reserved, so a submitted link or a
+    redirect can't point the runner at an internal service. The caller connects
+    to the returned address, not the name, so DNS can't be swapped between this
+    check and the connection (DNS rebinding).
     """
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
-        return False
+        return None
     try:
-        infos = socket.getaddrinfo(parts.hostname, parts.port or None)
+        infos = socket.getaddrinfo(
+            parts.hostname, parts.port or None, proto=socket.IPPROTO_TCP
+        )
     except OSError:
-        return False
-    for info in infos:
-        address = ipaddress.ip_address(info[4][0].split("%")[0])
-        if not address.is_global or address.is_multicast:
-            return False
-    return bool(infos)
+        return None
+    addresses = [ipaddress.ip_address(info[4][0].split("%")[0]) for info in infos]
+    if not addresses or any(not a.is_global or a.is_multicast for a in addresses):
+        return None
+    return str(addresses[0])
+
+
+def _pinned_request(url: str, ip: str) -> tuple[str, dict, dict]:
+    """URL rewritten to connect to `ip`, plus the Host header and TLS name to keep.
+
+    The request still says `Host: <name>`, and for https the TLS handshake still
+    sends and verifies the certificate against the original name (`sni_hostname`),
+    so virtual hosting and certificate checks work as if we had used the name.
+    """
+    parts = urlsplit(url)
+    host = f"[{ip}]" if ":" in ip else ip
+    netloc = f"{host}:{parts.port}" if parts.port else host
+    pinned = parts._replace(netloc=netloc).geturl()
+    host_header = f"{parts.hostname}:{parts.port}" if parts.port else parts.hostname
+    extensions = {"sni_hostname": parts.hostname} if parts.scheme == "https" else {}
+    return pinned, {"Host": host_header}, extensions
 
 
 def _decode(body: bytes, encoding: str | None) -> str:
@@ -106,15 +125,20 @@ def _download(url: str, headers: dict, *, html_only: bool) -> str | None:
     try:
         with httpx.Client(timeout=_TIMEOUT, follow_redirects=False) as client:
             for _ in range(MAX_REDIRECTS + 1):
-                if not _is_public_destination(url):
+                ip = _resolve_public(url)
+                if ip is None:
                     logger.info("page fetch refused for %s: not a public address", url)
                     return None
                 hop_headers = dict(headers)
                 if urlsplit(url).hostname != origin:
                     # Never forward a token (the README call's) to another host.
                     hop_headers.pop("Authorization", None)
+                pinned_url, host_header, extensions = _pinned_request(url, ip)
+                hop_headers.update(host_header)
 
-                with client.stream("GET", url, headers=hop_headers) as response:
+                with client.stream(
+                    "GET", pinned_url, headers=hop_headers, extensions=extensions
+                ) as response:
                     if response.is_redirect:
                         location = response.headers.get("location")
                         if not location:
