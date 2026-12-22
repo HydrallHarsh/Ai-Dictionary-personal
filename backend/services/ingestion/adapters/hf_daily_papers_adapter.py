@@ -61,12 +61,12 @@ class HuggingFaceDailyPapersAdapter(SourceAdapter):
             if not arxiv_id or not title or upvotes < MIN_UPVOTES:
                 continue
 
-            abstract = (
-                paper.get("summary")
-                or entry.get("summary")
-                or paper.get("ai_summary")
-                or ""
-            )
+            # The author's abstract only. Hugging Face's AI-generated summary is not
+            # used as a stand-in: the article would then be grounded in a secondary
+            # machine summary while crediting the arXiv paper as its source.
+            abstract = (paper.get("summary") or entry.get("summary") or "").strip()
+            if not abstract:
+                continue
             items.append(
                 RawData(
                     title=title,
