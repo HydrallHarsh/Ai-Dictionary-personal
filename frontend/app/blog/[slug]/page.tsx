@@ -17,6 +17,18 @@ import {
 } from "@/lib/markdown";
 import { hueFor } from "@/lib/source-hues";
 
+function safeExternalUrl(raw: string | null | undefined): string | null {
+	if (!raw) return null;
+	try {
+		const url = new URL(raw);
+		return url.protocol === "https:" || url.protocol === "http:"
+			? url.href
+			: null;
+	} catch {
+		return null;
+	}
+}
+
 /**
  * One article.
  *
@@ -114,6 +126,10 @@ export default async function BlogPostPage({ params }: PageProps) {
 	const source = post.metadata?.source
 		? normaliseSource(post.metadata.source)
 		: null;
+	// Every article is a rewrite of someone else's story, so the original is linked
+	// for readers who want to check it. `source_url` comes from scraped feeds, so only
+	// http(s) links are rendered; anything else (javascript:, data:) is dropped.
+	const sourceUrl = safeExternalUrl(post.metadata?.sourceUrl);
 	const rawMarkdown = explanationBlock?.data.content ?? "";
 	const markdown = sanitizeArticleMarkdown(rawMarkdown);
 	const headings = extractHeadings(markdown);
@@ -173,6 +189,23 @@ export default async function BlogPostPage({ params }: PageProps) {
 									/>
 									{source}
 								</span>
+							) : null}
+							{sourceUrl ? (
+								<>
+									{source ? <span aria-hidden="true">·</span> : null}
+									<a
+										href={sourceUrl}
+										target="_blank"
+										rel="noopener noreferrer"
+										className="group inline-flex items-center gap-1 underline-offset-4 transition-colors hover:text-foreground hover:underline"
+									>
+										Read the original
+										<ArrowUpRight
+											className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
+											aria-hidden="true"
+										/>
+									</a>
+								</>
 							) : null}
 							{difficulty === "intermediate" || difficulty === "advanced" ? (
 								<>

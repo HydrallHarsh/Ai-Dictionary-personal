@@ -12,7 +12,7 @@ import type { AllContentBlock, TitleBlock } from "@/types/content";
  * straight off the row instead of being dug back out of a blob.
  */
 const POST_COLUMNS =
-	"id, slug, title, summary, description, source_name, image_url, tags, difficulty, read_time, published_at, created_at";
+	"id, slug, title, summary, description, source_name, source_url, image_url, tags, difficulty, read_time, published_at, created_at";
 
 type PostRow = {
 	id: string;
@@ -21,6 +21,7 @@ type PostRow = {
 	summary: string | null;
 	description: string | null;
 	source_name: string | null;
+	source_url: string | null;
 	image_url: string | null;
 	tags: string[] | null;
 	difficulty: string | null;
@@ -33,6 +34,8 @@ type PostMetadata = {
 	title: string | null;
 	/** `posts.source_name` — the publication an entry came from. */
 	source: string | null;
+	/** `posts.source_url` — the original article, so a reader can check the summary. */
+	sourceUrl: string | null;
 };
 
 export type BlogPost = {
@@ -124,7 +127,11 @@ function mapRowToBlogPost(row: PostRow): BlogPost {
 		// requires one — but the migrated archive predates it, so the id stands in
 		// rather than routing those entries to /blog/null.
 		slug: asString(row.slug, row.id),
-		metadata: { title: row.title, source: row.source_name },
+		metadata: {
+			title: row.title,
+			source: row.source_name,
+			sourceUrl: row.source_url,
+		},
 		blocks: makeBlocks(row),
 	};
 }
