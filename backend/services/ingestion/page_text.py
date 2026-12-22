@@ -11,6 +11,7 @@ still queued with whatever the feed gave us.
 
 import logging
 import os
+import time
 
 import httpx
 from bs4 import BeautifulSoup
@@ -20,6 +21,10 @@ logger = logging.getLogger(__name__)
 PAGE_TIMEOUT = 15  # seconds; same bound as the feeds
 MAX_CONTENT_CHARS = 20000  # the bot truncates to 12k anyway; keep a little headroom
 MIN_USEFUL_CHARS = 200  # less than this is a cookie wall or a JS shell, not an article
+# Bounds on one download. `timeout` alone only bounds each network wait, so a server
+# that keeps trickling bytes could hold the run open; these bound the whole fetch.
+MAX_DOWNLOAD_BYTES = 2_000_000
+FETCH_DEADLINE_SECONDS = 20
 
 # Generic client name; some sites refuse requests with httpx's default UA.
 _HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; ai-dictionary-ingest/1.0)"}
@@ -38,27 +43,47 @@ _NOISE_TAGS = [
 ]
 
 
+def _download(url: str, headers: dict, *, html_only: bool) -> str | None:
+    """GET `url` under a byte cap and an overall deadline; return the text or None.
+
+    The response is streamed, so the content type is checked before the body is read
+    and an oversized or slow body is abandoned instead of being buffered.
+    """
+    deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
+    try:
+        with httpx.stream(
+            "GET", url, timeout=PAGE_TIMEOUT, follow_redirects=True, headers=headers
+        ) as response:
+            response.raise_for_status()
+            if html_only and "html" not in response.headers.get("content-type", ""):
+                return None
+            body = bytearray()
+            for chunk in response.iter_bytes():
+                body.extend(chunk)
+                if len(body) > MAX_DOWNLOAD_BYTES or time.monotonic() > deadline:
+                    logger.info(
+                        "page fetch abandoned for %s: too large or too slow", url
+                    )
+                    return None
+            encoding = response.encoding or "utf-8"
+    except Exception as e:
+        logger.info("page fetch failed for %s: %s", url, e)
+        return None
+    return bytes(body).decode(encoding, errors="replace")
+
+
 def fetch_page_text(url: str) -> str | None:
     """Return the main readable text of an HTML page, or None.
 
     PDFs and other non-HTML responses are skipped: they need a different parser
     and the item still has its title and feed description to fall back on.
     """
-    try:
-        response = httpx.get(
-            url, timeout=PAGE_TIMEOUT, follow_redirects=True, headers=_HEADERS
-        )
-        response.raise_for_status()
-    except Exception as e:
-        logger.info("page fetch failed for %s: %s", url, e)
-        return None
-
-    content_type = response.headers.get("content-type", "")
-    if "html" not in content_type:
+    html = _download(url, _HEADERS, html_only=True)
+    if html is None:
         return None
 
     try:
-        soup = BeautifulSoup(response.text, "lxml")
+        soup = BeautifulSoup(html, "lxml")
     except Exception as e:
         logger.info("page parse failed for %s: %s", url, e)
         return None
@@ -91,18 +116,10 @@ def fetch_github_readme(full_name: str) -> str | None:
     token = os.getenv("GITHUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    try:
-        response = httpx.get(
-            f"https://api.github.com/repos/{full_name}/readme",
-            headers=headers,
-            timeout=PAGE_TIMEOUT,
-        )
-        response.raise_for_status()
-    except Exception as e:
-        logger.info("README fetch failed for %s: %s", full_name, e)
-        return None
-
-    text = response.text.strip()
+    raw = _download(
+        f"https://api.github.com/repos/{full_name}/readme", headers, html_only=False
+    )
+    text = (raw or "").strip()
     if not text:
         return None
     return text[:MAX_CONTENT_CHARS]
