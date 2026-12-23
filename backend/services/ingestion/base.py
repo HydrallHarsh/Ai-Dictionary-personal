@@ -16,7 +16,7 @@ class RawData:
         None  # points, comments, etc. — not content, just signal
     )
     content: Optional[str] = (
-        None  # full article body when the feed ships it (RSS content:encoded); None otherwise
+        None  # article body: feed body, fetched page text or README; None if unreadable
     )
 
     def __post_init__(self):
