@@ -93,7 +93,7 @@ class State(TypedDict):
     name: Annotated[Optional[str], replace_reducer]
     source_url: Annotated[Optional[str], replace_reducer]
     raw_id: Annotated[Optional[str], replace_reducer]
-    # Full article body when the feed shipped it (raw_api_data.content), else None.
+    # Article body from raw_api_data.content (feed body, fetched page text or README), else None.
     # The description node prefers this over the thin RSS blurb in `data`.
     content: Annotated[Optional[str], replace_reducer]
 
