@@ -9,13 +9,12 @@ logger = logging.getLogger(__name__)
 # search per term and merging the results. Every term is AI-anchored on purpose:
 # an unqualified "Funding" or "Releases" search returns the whole front page, which
 # is what the unfiltered version was already doing.
+# No funding queries: triage rejects funding news anyway.
 SEARCH_QUERIES = [
     "LLM",
     "AI agent",
     "language model",
     "AI",
-    "AI funding",
-    "AI raised",
     "AI release",
 ]
 
