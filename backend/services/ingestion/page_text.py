@@ -5,6 +5,7 @@ Both helpers return None on any failure; the item is still queued.
 
 import logging
 import os
+import time
 
 import httpx
 from bs4 import BeautifulSoup
@@ -13,6 +14,8 @@ logger = logging.getLogger(__name__)
 
 MAX_CONTENT_CHARS = 20_000  # the bot truncates to 12k anyway
 MIN_USEFUL_CHARS = 200  # shorter is a cookie wall or a JS-only page
+MAX_DOWNLOAD_BYTES = 2_000_000
+FETCH_SECONDS = 20  # the whole download, not each read
 _HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; ai-dictionary-ingest/1.0)"}
 _NOISE_TAGS = [
     "script",
@@ -26,13 +29,29 @@ _NOISE_TAGS = [
 ]
 
 
+def _download(url: str, headers: dict, html_only: bool = False) -> str | None:
+    """Return the body as text, or None if it's too big, too slow or not HTML."""
+    deadline = time.monotonic() + FETCH_SECONDS
+    with httpx.stream(
+        "GET", url, headers=headers, timeout=15, follow_redirects=True
+    ) as r:
+        r.raise_for_status()
+        if html_only and "html" not in r.headers.get("content-type", ""):
+            return None  # PDFs, model weights and the like: skip before downloading
+        body = b""
+        for chunk in r.iter_bytes():
+            body += chunk
+            if len(body) > MAX_DOWNLOAD_BYTES or time.monotonic() > deadline:
+                return None
+        return body.decode(r.encoding or "utf-8", errors="replace")
+
+
 def fetch_page_text(url: str) -> str | None:
     try:
-        response = httpx.get(url, headers=_HEADERS, timeout=15, follow_redirects=True)
-        response.raise_for_status()
-        if "html" not in response.headers.get("content-type", ""):
-            return None  # PDFs and the like
-        soup = BeautifulSoup(response.text, "lxml")
+        html = _download(url, _HEADERS, html_only=True)
+        if not html:
+            return None
+        soup = BeautifulSoup(html, "lxml")
     except Exception as e:
         logger.info("page fetch failed for %s: %s", url, e)
         return None
@@ -49,13 +68,8 @@ def fetch_github_readme(full_name: str) -> str | None:
     if token := os.getenv("GITHUB_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
     try:
-        response = httpx.get(
-            f"https://api.github.com/repos/{full_name}/readme",
-            headers=headers,
-            timeout=15,
-        )
-        response.raise_for_status()
+        text = _download(f"https://api.github.com/repos/{full_name}/readme", headers)
     except Exception as e:
         logger.info("README fetch failed for %s: %s", full_name, e)
         return None
-    return response.text.strip()[:MAX_CONTENT_CHARS] or None
+    return (text or "").strip()[:MAX_CONTENT_CHARS] or None

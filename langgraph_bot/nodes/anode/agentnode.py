@@ -48,7 +48,7 @@ def _primary_source(state: State) -> str:
     ``content`` is the persisted article body. It is richer than ``data``, which is
     normally only the feed blurb, but is truncated to protect the context budget.
     """
-    body = state.get("content")
+    body = (state.get("content") or "").strip()
     if body:
         return body[:MAX_SOURCE_CHARS]
     return state.get("data") or ""
